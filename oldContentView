@@ -1,0 +1,167 @@
+import SwiftUI
+import RealityKit
+import ARKit
+import Combine
+import ModelIO
+import MetalKit
+
+struct ContentView: View {
+    @StateObject var scanner = FloorPlanScanner()
+    
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            ARViewContainer(scanner: scanner)
+                .edgesIgnoringSafeArea(.all)
+            
+            HStack {
+                Button(scanner.isScanning ? "Stop Scan" : "Start Scan") {
+                    scanner.toggleScan()
+                }
+                .padding()
+                .background(Color.blue.opacity(0.7))
+                .foregroundColor(.white)
+                .cornerRadius(10)
+                
+                Button("Export USDZ") {
+                    scanner.exportFloorPlan()
+                }
+                .padding()
+                .background(Color.green.opacity(0.7))
+                .foregroundColor(.white)
+                .cornerRadius(10)
+            }
+            .padding()
+        }
+    }
+}
+
+struct ARViewContainer: UIViewRepresentable {
+    @ObservedObject var scanner: FloorPlanScanner
+    
+    func makeUIView(context: Context) -> ARView {
+        let arView = ARView(frame: .zero)
+        scanner.arView = arView
+        
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.horizontal, .vertical]
+        arView.session.run(config)
+        arView.session.delegate = scanner
+        
+        return arView
+    }
+    
+    func updateUIView(_ uiView: ARView, context: Context) {}
+}
+
+class FloorPlanScanner: NSObject, ObservableObject, ARSessionDelegate {
+    @Published var isScanning = false
+    weak var arView: ARView?
+    
+    private var anchorEntitiesByID: [UUID: AnchorEntity] = [:]
+    
+    func toggleScan() {
+        isScanning.toggle()
+        if !isScanning {
+            print("Scan stopped")
+        } else {
+            print("Scan started")
+            anchorEntitiesByID.removeAll()
+            arView?.scene.anchors.removeAll()
+        }
+    }
+    
+    func exportFloorPlan() {
+        guard let arView = arView else { return }
+        guard !anchorEntitiesByID.isEmpty else {
+            print("No content to export")
+            return
+        }
+        
+        let asset = MDLAsset()
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        
+        for (_, anchorEntity) in anchorEntitiesByID {
+            for child in anchorEntity.children {
+                if let modelEntity = child as? ModelEntity,
+                   let mesh = modelEntity.model?.mesh {
+                    
+                    if let mdlMesh = try? MDLMesh() {
+                        asset.add(mdlMesh)
+                    }
+                }
+            }
+        }
+        
+        let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent("floorplan.usdz")
+        
+        do {
+            if FileManager.default.fileExists(atPath: exportURL.path) {
+                try FileManager.default.removeItem(at: exportURL)
+            }
+            
+            if MDLAsset.canExportFileExtension("usdz") {
+                try asset.export(to: exportURL)
+                print("✅ USDZ exported to: \(exportURL.path)")
+            } else {
+                print("⚠️ USDZ export not supported on this device — try .obj fallback")
+                let objURL = exportURL.deletingPathExtension().appendingPathExtension("obj")
+                try asset.export(to: objURL)
+                print("✅ OBJ exported instead: \(objURL.path)")
+            }
+        } catch {
+            print("❌ Export failed: \(error)")
+        }
+    }
+    
+    // MARK: - ARSessionDelegate
+    func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        guard isScanning else { return }
+        for anchor in anchors {
+            if let planeAnchor = anchor as? ARPlaneAnchor {
+                addPlaneAnchor(planeAnchor)
+            }
+        }
+    }
+    
+    func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        guard isScanning else { return }
+        for anchor in anchors {
+            if let planeAnchor = anchor as? ARPlaneAnchor {
+                updatePlaneAnchor(planeAnchor)
+            }
+        }
+    }
+    
+    // MARK: - Plane Handling
+    private func addPlaneAnchor(_ planeAnchor: ARPlaneAnchor) {
+        guard let arView = arView else { return }
+        
+        let anchorEntity = AnchorEntity(anchor: planeAnchor)
+        anchorEntity.name = planeAnchor.identifier.uuidString
+        
+        let mesh = MeshResource.generatePlane(width: planeAnchor.extent.x,
+                                              depth: planeAnchor.extent.z)
+        let material = SimpleMaterial(color: .cyan.withAlphaComponent(0.4), isMetallic: false)
+        let model = ModelEntity(mesh: mesh, materials: [material])
+        model.position = SIMD3<Float>(planeAnchor.center.x, 0, planeAnchor.center.z)
+        
+        anchorEntity.addChild(model)
+        arView.scene.addAnchor(anchorEntity)
+        anchorEntitiesByID[planeAnchor.identifier] = anchorEntity
+        
+        print("Added plane anchor: \(planeAnchor.identifier), extent: \(planeAnchor.extent)")
+    }
+    
+    private func updatePlaneAnchor(_ planeAnchor: ARPlaneAnchor) {
+        guard let anchorEntity = anchorEntitiesByID[planeAnchor.identifier] else { return }
+        guard let model = anchorEntity.children.first as? ModelEntity else { return }
+        
+        // Update mesh
+        let mesh = MeshResource.generatePlane(width: planeAnchor.extent.x,
+                                              depth: planeAnchor.extent.z)
+        model.model?.mesh = mesh
+        model.position = SIMD3<Float>(planeAnchor.center.x, 0, planeAnchor.center.z)
+        
+        print("Updated plane anchor: \(planeAnchor.identifier), extent: \(planeAnchor.extent)")
+    }
+}
